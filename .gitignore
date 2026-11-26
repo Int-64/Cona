@@ -1,0 +1,14 @@
+model/
+
+# Visual Studio
+.vs/
+*.VC.db
+*.VC.opendb
+*.suo
+
+# Python
+__pycache__/
+
+# OS
+.DS_Store
+Thumbs.db

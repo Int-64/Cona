@@ -27,6 +27,10 @@ def predict_yield() -> list[dict[str, int | float]]:
     the next 90 business days using the server's fixed market inputs.
     """
     artifact = joblib.load(MODEL_PATH)
+    return forecast_yield(artifact)
+
+
+def forecast_yield(artifact: dict) -> list[dict[str, int | float]]:
     horizons = np.arange(1, 91)
     inputs = pd.DataFrame([FEATURES] * len(horizons)).assign(horizon=horizons)
     inputs = inputs[artifact["feature_columns"]]
@@ -47,5 +51,54 @@ def predict_yield() -> list[dict[str, int | float]]:
     }).to_dict(orient="records")
 
 
+@mcp.tool()
+def explain_yield(horizon: int = 30, quantile: float = 0.50) -> dict:
+    """Explain q05, q50, or q95 for one horizon from 1 to 90 business days.
+    Pass quantile as 0.05, 0.50, or 0.95. SHAP contributions and the separate
+    prediction interval adjustment are in percentage points.
+    """
+    if not 1 <= horizon <= 90:
+        raise ValueError("horizon must be between 1 and 90 business days")
+    if quantile not in ALPHAS:
+        raise ValueError("quantile must be 0.05, 0.50, or 0.95")
+
+    artifact = joblib.load(MODEL_PATH)
+    inputs = pd.DataFrame([{**FEATURES, "horizon": horizon}])
+    inputs = inputs[artifact["feature_columns"]]
+    model = artifact["models"][quantile]
+    shap_values = model.predict(inputs, pred_contrib=True)[0]
+
+    scale = np.sqrt(horizon)
+    # Apply the same yield reconstruction as predict_yield at this horizon.
+    base_yield = float(FEATURES["10y_yield"] + scale * shap_values[-1])
+    contributions = [
+        {
+            "feature": feature,
+            "input_value": inputs[feature].iloc[0].item(),
+            "shap_pp": float(scale * value),
+        }
+        for feature, value in zip(inputs.columns, shap_values[:-1], strict=True)
+    ]
+    contributions.sort(key=lambda item: abs(item["shap_pp"]), reverse=True)
+
+    unadjusted_yield = base_yield + sum(item["shap_pp"] for item in contributions)
+    column = {0.05: "q05", 0.50: "q50", 0.95: "q95"}[quantile]
+    final_yield = forecast_yield(artifact)[horizon - 1][column]
+
+    return {
+        "horizon": horizon,
+        "quantile": quantile,
+        "base_yield_pct": base_yield,
+        "predicted_yield_pct": final_yield,
+        "interval_adjustment_pp": final_yield - unadjusted_yield if quantile != 0.50 else 0.0,
+        "contributions": contributions,
+    }
+
+
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    mcp.run(
+        transport="http",
+        host="127.0.0.1",
+        port=8000,
+        path="/mcp"
+    )
